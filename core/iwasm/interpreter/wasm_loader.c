@@ -7448,6 +7448,8 @@ wasm_loader_find_block_addr(WASMExecEnv *exec_env, BlockAddr *block_addr_cache,
                     /* stop search and return the address of the catch block */
                     return true;
                 }
+                /* skip tag_index, else it is read as an opcode */
+                skip_leb(p);
                 break;
             case WASM_OP_CATCH_ALL:
                 if (block_nested_depth == 1) {
