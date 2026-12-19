@@ -509,6 +509,8 @@ typedef struct AOTCompContext {
 
     /* Use profile file collected by LLVM PGO */
     char *use_prof_file;
+    /* wamrc --hot-funcs, see aot_llvm.c wamrc_func_is_hot */
+    char *hot_funcs;
 
     /* Enable to use segment register as the base addr
        of linear memory for load/store operations */

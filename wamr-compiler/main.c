@@ -192,6 +192,7 @@ print_help()
     printf("  --enable-llvm-passes=<passes>\n");
     printf("                            Enable the specified LLVM passes, using comma to separate\n");
     printf("  --use-prof-file=<file>    Use profile file collected by LLVM PGO (Profile-Guided Optimization)\n");
+    printf("  --hot-funcs=<i,j,...>     Place these defined functions together, after the other code\n");
     printf("  --enable-segue[=<flags>]  Enable using segment register GS as the base address of linear memory,\n");
     printf("                            only available on linux x86-64, which may improve performance,\n");
     printf("                            flags can be: i32.load, i64.load, f32.load, f64.load, v128.load,\n");
@@ -596,6 +597,11 @@ main(int argc, char *argv[])
             if (argv[0][21] == '\0')
                 PRINT_HELP_AND_EXIT();
             option.llvm_passes = argv[0] + 21;
+        }
+        else if (!strncmp(argv[0], "--hot-funcs=", 12)) {
+            if (argv[0][12] == '\0')
+                PRINT_HELP_AND_EXIT();
+            option.hot_funcs = argv[0] + 12;
         }
         else if (!strncmp(argv[0], "--use-prof-file=", 16)) {
             if (argv[0][16] == '\0')

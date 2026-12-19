@@ -82,6 +82,9 @@ typedef struct AOTCompOption {
     bool enable_shared_heap;
     bool enable_shared_chain;
     char *use_prof_file;
+    /* Defined function indices placed together in ".text.hot."
+       (comma-separated), see wamrc --hot-funcs */
+    char *hot_funcs;
     uint32_t opt_level;
     uint32_t size_level;
     uint32_t output_format;
