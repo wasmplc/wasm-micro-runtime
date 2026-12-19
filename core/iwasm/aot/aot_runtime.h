@@ -144,6 +144,16 @@ typedef struct AOTModuleInstanceExtra {
     WASMModuleInstanceCommon **import_func_module_insts;
 #endif
 
+#if WASM_ENABLE_AOT_EXCE_HANDLING != 0
+    /* The wasm exception in flight, valid while exce_pending is set and
+       cur_exception holds AOT_EXCE_UNCAUGHT_MSG. Not read by AOT code
+       directly: only through aot_exce_get_tag/aot_exce_catch. */
+    bool exce_pending;
+    uint32 exce_tag_index;
+    uint32 exce_cell_num;
+    uint32 exce_cell_capacity;
+    uint32 *exce_cells;
+#endif
 } AOTModuleInstanceExtra;
 
 #if defined(BUILD_TARGET_X86_64) || defined(BUILD_TARGET_AMD_64)
@@ -656,6 +666,36 @@ aot_get_exception(AOTModuleInstance *module_inst);
  */
 bool
 aot_copy_exception(AOTModuleInstance *module_inst, char *exception_buf);
+
+#if WASM_ENABLE_AOT_EXCE_HANDLING != 0
+/* The cur_exception text of a wasm exception nobody caught, as the
+   classic interpreter reports it */
+#define AOT_EXCE_UNCAUGHT_MSG "Exception: uncaught wasm exception"
+
+/**
+ * Throw a wasm exception (throw/rethrow in AOT code): record the tag and
+ * payload and set cur_exception, so the caller's pending-exception checks
+ * unwind to the nearest enclosing try.
+ */
+void
+aot_exce_throw(AOTModuleInstance *module_inst, uint32 tag_index,
+               const uint32 *cells, uint32 cell_num);
+
+/**
+ * The tag index of the pending wasm exception, or -1 when cur_exception is
+ * a trap (traps are never caught).
+ */
+int32
+aot_exce_get_tag(AOTModuleInstance *module_inst);
+
+/**
+ * Take the pending wasm exception into a catch clause: write
+ * [tag index, cell count, cells...] to rec (room for capacity cells) and
+ * clear the exception.
+ */
+void
+aot_exce_catch(AOTModuleInstance *module_inst, uint32 *rec, uint32 capacity);
+#endif
 
 uint64
 aot_module_malloc_internal(AOTModuleInstance *module_inst, WASMExecEnv *env,

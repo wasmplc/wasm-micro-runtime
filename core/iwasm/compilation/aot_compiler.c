@@ -1071,6 +1071,9 @@ aot_compile_func(AOTCompContext *comp_ctx, uint32 func_index)
             case WASM_OP_BLOCK:
             case WASM_OP_LOOP:
             case WASM_OP_IF:
+#if WASM_ENABLE_EXCE_HANDLING != 0
+            case WASM_OP_TRY:
+#endif
             {
                 value_type = *frame_ip++;
                 if (value_type == VALUE_TYPE_I32 || value_type == VALUE_TYPE_I64
@@ -1111,7 +1114,12 @@ aot_compile_func(AOTCompContext *comp_ctx, uint32 func_index)
                 }
                 if (!aot_compile_op_block(
                         comp_ctx, func_ctx, &frame_ip, frame_ip_end,
-                        (uint32)(LABEL_TYPE_BLOCK + opcode - WASM_OP_BLOCK),
+#if WASM_ENABLE_EXCE_HANDLING != 0
+                        opcode == WASM_OP_TRY
+                            ? LABEL_TYPE_TRY
+                            :
+#endif
+                            (uint32)(LABEL_TYPE_BLOCK + opcode - WASM_OP_BLOCK),
                         param_count, param_types, result_count, result_types))
                     return false;
                 break;
@@ -1120,6 +1128,9 @@ aot_compile_func(AOTCompContext *comp_ctx, uint32 func_index)
             case EXT_OP_BLOCK:
             case EXT_OP_LOOP:
             case EXT_OP_IF:
+#if WASM_ENABLE_EXCE_HANDLING != 0
+            case EXT_OP_TRY:
+#endif
             {
                 read_leb_int32(frame_ip, frame_ip_end, type_index);
                 /* type index was checked in wasm loader */
@@ -1132,11 +1143,58 @@ aot_compile_func(AOTCompContext *comp_ctx, uint32 func_index)
                 result_types = func_type->types + param_count;
                 if (!aot_compile_op_block(
                         comp_ctx, func_ctx, &frame_ip, frame_ip_end,
-                        (uint32)(LABEL_TYPE_BLOCK + opcode - EXT_OP_BLOCK),
+#if WASM_ENABLE_EXCE_HANDLING != 0
+                        opcode == EXT_OP_TRY
+                            ? LABEL_TYPE_TRY
+                            :
+#endif
+                            (uint32)(LABEL_TYPE_BLOCK + opcode - EXT_OP_BLOCK),
                         param_count, param_types, result_count, result_types))
                     return false;
                 break;
             }
+
+#if WASM_ENABLE_EXCE_HANDLING != 0
+            case WASM_OP_CATCH:
+            {
+                uint32 tag_index;
+                read_leb_uint32(frame_ip, frame_ip_end, tag_index);
+                if (!aot_compile_op_catch(comp_ctx, func_ctx, tag_index,
+                                          &frame_ip, frame_ip_end))
+                    return false;
+                break;
+            }
+
+            case WASM_OP_CATCH_ALL:
+                if (!aot_compile_op_catch(comp_ctx, func_ctx, (uint32)-1,
+                                          &frame_ip, frame_ip_end))
+                    return false;
+                break;
+
+            case WASM_OP_DELEGATE:
+                read_leb_uint32(frame_ip, frame_ip_end, br_depth);
+                if (!aot_compile_op_delegate(comp_ctx, func_ctx, br_depth,
+                                             &frame_ip))
+                    return false;
+                break;
+
+            case WASM_OP_THROW:
+            {
+                uint32 tag_index;
+                read_leb_uint32(frame_ip, frame_ip_end, tag_index);
+                if (!aot_compile_op_throw(comp_ctx, func_ctx, tag_index,
+                                          &frame_ip))
+                    return false;
+                break;
+            }
+
+            case WASM_OP_RETHROW:
+                read_leb_uint32(frame_ip, frame_ip_end, br_depth);
+                if (!aot_compile_op_rethrow(comp_ctx, func_ctx, br_depth,
+                                            &frame_ip))
+                    return false;
+                break;
+#endif /* end of WASM_ENABLE_EXCE_HANDLING != 0 */
 
             case WASM_OP_ELSE:
                 if (!aot_compile_op_else(comp_ctx, func_ctx, &frame_ip))

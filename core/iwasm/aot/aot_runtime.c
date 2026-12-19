@@ -2343,6 +2343,11 @@ aot_deinstantiate(AOTModuleInstance *module_inst, bool is_sub_inst)
         wasm_runtime_free(extra->import_func_module_insts);
 #endif
 
+#if WASM_ENABLE_AOT_EXCE_HANDLING != 0
+    if (extra->exce_cells)
+        wasm_runtime_free(extra->exce_cells);
+#endif
+
     if (module_inst->tables)
         wasm_runtime_free(module_inst->tables);
 
@@ -2788,6 +2793,72 @@ aot_set_exception_with_id(AOTModuleInstance *module_inst, uint32 id)
     wasm_runtime_access_exce_check_guard_page();
 #endif
 }
+
+#if WASM_ENABLE_AOT_EXCE_HANDLING != 0
+void
+aot_exce_throw(AOTModuleInstance *module_inst, uint32 tag_index,
+               const uint32 *cells, uint32 cell_num)
+{
+    AOTModuleInstanceExtra *e = (AOTModuleInstanceExtra *)module_inst->e;
+
+    if (cell_num > e->exce_cell_capacity) {
+        uint32 *new_cells = wasm_runtime_malloc(sizeof(uint32) * cell_num);
+        if (!new_cells) {
+            e->exce_pending = false;
+            aot_set_exception_with_id(module_inst, EXCE_OUT_OF_MEMORY);
+            return;
+        }
+        if (e->exce_cells)
+            wasm_runtime_free(e->exce_cells);
+        e->exce_cells = new_cells;
+        e->exce_cell_capacity = cell_num;
+    }
+    if (cell_num)
+        bh_memcpy_s(e->exce_cells, sizeof(uint32) * e->exce_cell_capacity,
+                    cells, sizeof(uint32) * cell_num);
+    e->exce_tag_index = tag_index;
+    e->exce_cell_num = cell_num;
+    e->exce_pending = true;
+    /* Set the exception of this instance only: unlike a trap, a wasm
+       exception is not propagated to the other threads of a cluster, and
+       the AOT code only tests the first byte. A constant copy, no
+       snprintf, since programs may throw often (e.g. C longjmp). */
+    bh_memcpy_s(module_inst->cur_exception, sizeof(module_inst->cur_exception),
+                AOT_EXCE_UNCAUGHT_MSG, sizeof(AOT_EXCE_UNCAUGHT_MSG));
+}
+
+int32
+aot_exce_get_tag(AOTModuleInstance *module_inst)
+{
+    AOTModuleInstanceExtra *e = (AOTModuleInstanceExtra *)module_inst->e;
+
+    /* A trap raised after an uncaught exception overwrites cur_exception
+       but leaves exce_pending set: the text tells the two apart. */
+    if (e->exce_pending
+        && !strcmp(module_inst->cur_exception, AOT_EXCE_UNCAUGHT_MSG))
+        return (int32)e->exce_tag_index;
+    return -1;
+}
+
+void
+aot_exce_catch(AOTModuleInstance *module_inst, uint32 *rec, uint32 capacity)
+{
+    AOTModuleInstanceExtra *e = (AOTModuleInstanceExtra *)module_inst->e;
+    uint32 cell_num = e->exce_cell_num;
+
+    /* The compiler sizes rec for the largest tag payload of the module */
+    bh_assert(e->exce_pending && cell_num <= capacity);
+    if (cell_num > capacity)
+        cell_num = capacity;
+    rec[0] = e->exce_tag_index;
+    rec[1] = cell_num;
+    if (cell_num)
+        bh_memcpy_s(rec + 2, sizeof(uint32) * capacity, e->exce_cells,
+                    sizeof(uint32) * cell_num);
+    e->exce_pending = false;
+    module_inst->cur_exception[0] = '\0';
+}
+#endif /* end of WASM_ENABLE_AOT_EXCE_HANDLING != 0 */
 
 const char *
 aot_get_exception(AOTModuleInstance *module_inst)

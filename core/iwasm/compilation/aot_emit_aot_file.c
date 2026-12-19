@@ -886,6 +886,26 @@ get_export_size(AOTCompContext *comp_ctx, AOTExport *export)
            + get_string_size(comp_ctx, export->name);
 }
 
+/* Tag exports are not written to the AOT file: AOT code identifies a tag by
+   its module-local index and there is no cross-module tag linking (see
+   doc/aot_exception_handling.md), so an exported tag has no use, and the
+   AOT loader knows no tag export kind. */
+#if WASM_ENABLE_TAGS != 0
+#define IS_AOT_SKIPPED_EXPORT(export) ((export)->kind == EXPORT_KIND_TAG)
+#else
+#define IS_AOT_SKIPPED_EXPORT(export) false
+#endif
+
+static uint32
+get_aot_export_count(AOTExport *exports, uint32 export_count)
+{
+    uint32 i, n = 0;
+    for (i = 0; i < export_count; i++)
+        if (!IS_AOT_SKIPPED_EXPORT(&exports[i]))
+            n++;
+    return n;
+}
+
 static uint32
 get_exports_size(AOTCompContext *comp_ctx, AOTExport *exports,
                  uint32 export_count)
@@ -894,6 +914,8 @@ get_exports_size(AOTCompContext *comp_ctx, AOTExport *exports,
     uint32 size = 0, i;
 
     for (i = 0; i < export_count; i++, export ++) {
+        if (IS_AOT_SKIPPED_EXPORT(export))
+            continue;
         size = align_uint(size, 4);
         size += get_export_size(comp_ctx, export);
     }
@@ -2718,9 +2740,11 @@ aot_emit_export_section(uint8 *buf, uint8 *buf_end, uint32 *p_offset,
 
     EMIT_U32(AOT_SECTION_TYPE_EXPORT);
     EMIT_U32(section_size);
-    EMIT_U32(export_count);
+    EMIT_U32(get_aot_export_count(export, export_count));
 
     for (i = 0; i < export_count; i++, export ++) {
+        if (IS_AOT_SKIPPED_EXPORT(export))
+            continue;
         offset = align_uint(offset, 4);
         EMIT_U32(export->index);
         EMIT_U8(export->kind);

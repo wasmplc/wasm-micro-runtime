@@ -22,6 +22,30 @@ bool
 aot_compile_op_else(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
                     uint8 **p_frame_ip);
 
+/* Where a pending exception goes from the current position: the dispatch
+   block of the innermost enclosing try body, or the function return block */
+LLVMBasicBlockRef
+aot_get_exce_target(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx);
+
+#if WASM_ENABLE_EXCE_HANDLING != 0
+/* tag_index (uint32)-1: catch_all */
+bool
+aot_compile_op_catch(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
+                     uint32 tag_index, uint8 **p_frame_ip, uint8 *frame_ip_end);
+
+bool
+aot_compile_op_delegate(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
+                        uint32 depth, uint8 **p_frame_ip);
+
+bool
+aot_compile_op_throw(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
+                     uint32 tag_index, uint8 **p_frame_ip);
+
+bool
+aot_compile_op_rethrow(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
+                       uint32 depth, uint8 **p_frame_ip);
+#endif
+
 bool
 aot_compile_op_end(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
                    uint8 **p_frame_ip);

@@ -3342,6 +3342,46 @@ aot_create_comp_context(const AOTCompData *comp_data, aot_comp_option_t option)
         comp_ctx->enable_bound_check = true;
     }
 
+#if WASM_ENABLE_EXCE_HANDLING != 0
+    if (wasm_module->import_tag_count + wasm_module->tag_count > 0) {
+        uint32 t, tag_count =
+            wasm_module->import_tag_count + wasm_module->tag_count;
+
+        if (option->enable_gc) {
+            aot_set_last_error("exception handling with GC is not supported "
+                               "by the AOT compiler.");
+            goto fail;
+        }
+        comp_ctx->enable_exce_handling = true;
+        for (t = 0; t < tag_count; t++) {
+            const WASMFuncType *tag_type =
+                t < wasm_module->import_tag_count
+                    ? wasm_module->import_tags[t].u.tag.tag_type
+                    : wasm_module->tags[t - wasm_module->import_tag_count]
+                          ->tag_type;
+            uint32 k, cells = 0;
+            for (k = 0; k < tag_type->param_count; k++) {
+                switch (tag_type->types[k]) {
+                    case VALUE_TYPE_I32:
+                    case VALUE_TYPE_F32:
+                        cells += 1;
+                        break;
+                    case VALUE_TYPE_I64:
+                    case VALUE_TYPE_F64:
+                        cells += 2;
+                        break;
+                    default:
+                        aot_set_last_error("exception payload type not "
+                                           "supported by the AOT compiler.");
+                        goto fail;
+                }
+            }
+            if (cells > comp_ctx->exce_max_cell_num)
+                comp_ctx->exce_max_cell_num = cells;
+        }
+    }
+#endif
+
     /* Return error if SIMD is disabled by command line but SIMD instructions
      * are used */
     if (!option->enable_simd && wasm_module->is_simd_used) {

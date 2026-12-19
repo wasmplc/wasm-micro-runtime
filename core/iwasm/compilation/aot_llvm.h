@@ -194,6 +194,30 @@ typedef struct AOTBlock {
     /* The max frame stack pointer that br/br_if/br_table/br_on_xxx
        opcodes ever reached when they jumped to the end this block */
     AOTValueSlot *frame_sp_max_reached;
+
+#if WASM_ENABLE_EXCE_HANDLING != 0
+    /* Legacy exception handling, LABEL_TYPE_TRY blocks only.
+       See doc/aot_exception_handling.md. */
+    /* end of the current segment (the try body or a catch clause): the
+       address of the next catch, catch_all, delegate or end opcode */
+    uint8 *wasm_code_seg_end;
+    /* the try body is finished, a catch clause is being translated */
+    bool in_catch;
+    /* the current segment ended in unreachable code */
+    bool seg_unreachable;
+    /* the closing end or delegate has been translated */
+    bool try_finalized;
+    /* where a throw inside the try body goes, created on first use */
+    LLVMBasicBlockRef llvm_dispatch_block;
+    /* the open (unterminated) block of the catch-clause chain */
+    LLVMBasicBlockRef llvm_next_check;
+    /* the pending tag index, read once in the dispatch block */
+    LLVMValueRef exce_tag;
+    /* exception record of the current catch clause, for rethrow:
+       [tag index, cell count, cells...] */
+    LLVMValueRef exce_rec;
+    uint32 catch_index;
+#endif
 } AOTBlock;
 
 /**
@@ -202,8 +226,9 @@ typedef struct AOTBlock {
 typedef struct AOTBlockStack {
     AOTBlock *block_list_head;
     AOTBlock *block_list_end;
-    /* Current block index of each block type */
-    uint32 block_index[3];
+    /* Current block index of each block type: block, loop, if, (function),
+       try */
+    uint32 block_index[5];
 } AOTBlockStack;
 
 typedef struct AOTCheckedAddr {
@@ -272,6 +297,11 @@ typedef struct AOTFuncContext {
 #endif
 
     unsigned int stack_consumption_for_func_call;
+
+#if WASM_ENABLE_EXCE_HANDLING != 0
+    /* scratch cells a throw stores its payload into, created on first use */
+    LLVMValueRef exce_throw_cells;
+#endif
 
     LLVMValueRef locals[1];
 } AOTFuncContext;
@@ -415,6 +445,15 @@ typedef struct AOTCompContext {
 
     /* Boundary Check */
     bool enable_bound_check;
+
+#if WASM_ENABLE_EXCE_HANDLING != 0
+    /* The module throws wasm exceptions (it has tags): every call is
+       followed by a pending-exception check and a frame returns early
+       instead of trapping, see doc/aot_exception_handling.md */
+    bool enable_exce_handling;
+    /* The largest tag payload of the module, in 32-bit cells */
+    uint32 exce_max_cell_num;
+#endif
 
     /* Native stack boundary Check */
     bool enable_stack_bound_check;

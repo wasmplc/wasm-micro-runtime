@@ -192,6 +192,15 @@ typedef struct {
 #define REG_SHARED_HEAP_SYM()
 #endif
 
+#if WASM_ENABLE_AOT_EXCE_HANDLING != 0
+#define REG_AOT_EXCE_SYM()                 \
+    REG_SYM(aot_exce_throw),               \
+    REG_SYM(aot_exce_get_tag),             \
+    REG_SYM(aot_exce_catch),
+#else
+#define REG_AOT_EXCE_SYM()
+#endif
+
 #define REG_COMMON_SYMBOLS                \
     REG_SYM(aot_set_exception_with_id),   \
     REG_SYM(aot_invoke_native),           \
@@ -226,6 +235,7 @@ typedef struct {
     REG_GC_SYM()                          \
     REG_STRINGREF_SYM()                   \
     REG_SHARED_HEAP_SYM()                 \
+    REG_AOT_EXCE_SYM()                    \
 
 #define CHECK_RELOC_OFFSET(data_size) do {              \
     if (!check_reloc_offset(target_section_size,        \

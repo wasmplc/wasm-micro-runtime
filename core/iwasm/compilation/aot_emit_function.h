@@ -16,6 +16,12 @@ bool
 aot_compile_op_call(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
                     uint32 func_idx, bool tail_call);
 
+/* Create func_ctx->func_return_block if needed: the block a frame leaves
+   through when an exception is pending */
+bool
+aot_create_func_return_block(AOTCompContext *comp_ctx,
+                             AOTFuncContext *func_ctx);
+
 bool
 aot_compile_op_call_indirect(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
                              uint32 type_idx, uint32 tbl_idx);

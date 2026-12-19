@@ -54,6 +54,13 @@ add_definitions(-DWASM_ENABLE_LOAD_CUSTOM_SECTION=1)
 add_definitions(-DWASM_ENABLE_MODULE_INST_CONTEXT=1)
 add_definitions(-DWASM_ENABLE_MEMORY64=1)
 add_definitions(-DWASM_ENABLE_EXTENDED_CONST_EXPR=1)
+# Legacy wasm exception handling (try/catch/throw/rethrow/delegate), see
+# doc/aot_exception_handling.md. On by default; modules without tags
+# compile exactly as before.
+if (NOT DEFINED WAMR_BUILD_EXCE_HANDLING OR WAMR_BUILD_EXCE_HANDLING EQUAL 1)
+  add_definitions(-DWASM_ENABLE_EXCE_HANDLING=1)
+  add_definitions(-DWASM_ENABLE_TAGS=1)
+endif ()
 
 add_definitions(-DWASM_ENABLE_GC=1)
 

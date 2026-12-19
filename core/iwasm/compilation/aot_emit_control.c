@@ -7,17 +7,20 @@
 #include "aot_compiler.h"
 #include "aot_emit_exception.h"
 #include "aot_stack_frame_comp.h"
+#include "aot_emit_function.h"
 #if WASM_ENABLE_GC != 0
 #include "aot_emit_gc.h"
 #endif
 #include "../aot/aot_runtime.h"
 #include "../interpreter/wasm_loader.h"
+#include "../interpreter/wasm_opcode.h"
 
 #if WASM_ENABLE_DEBUG_AOT != 0
 #include "debug/dwarf_extractor.h"
 #endif
 
-static char *block_name_prefix[] = { "block", "loop", "if" };
+/* indexed by label type: block, loop, if, function (unused), try */
+static char *block_name_prefix[] = { "block", "loop", "if", "func", "try" };
 static char *block_name_suffix[] = { "begin", "else", "end" };
 
 /* clang-format off */
@@ -255,6 +258,24 @@ restore_frame_sp_for_op_end(AOTBlock *block, AOTCompFrame *aot_frame)
     aot_frame->sp = block->frame_sp_begin;
 }
 
+#if WASM_ENABLE_EXCE_HANDLING != 0
+static bool
+goto_try_seg_end(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
+                 AOTBlock *block, uint8 **p_frame_ip)
+{
+    aot_value_stack_destroy(comp_ctx, &block->value_stack);
+    if (comp_ctx->aot_frame)
+        restore_frame_sp_for_op_else(block, comp_ctx->aot_frame);
+    block->seg_unreachable = true;
+    /* The main loop translates the catch/catch_all/delegate/end opcode */
+    *p_frame_ip = block->wasm_code_seg_end;
+    return true;
+}
+
+static bool
+find_try_seg_end(uint8 *start, uint8 *frame_ip_end, uint8 **p_seg_end);
+#endif
+
 static bool
 handle_next_reachable_block(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
                             uint8 **p_frame_ip)
@@ -302,7 +323,16 @@ handle_next_reachable_block(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
         return true;
     }
 
-    while (block && !block->is_reachable) {
+    while (block) {
+#if WASM_ENABLE_EXCE_HANDLING != 0
+        /* The code after this point up to the next catch, catch_all,
+           delegate or end of a try is unreachable: continue there, the
+           catch clauses and the end of a try are always translated */
+        if (block->label_type == LABEL_TYPE_TRY && !block->try_finalized)
+            return goto_try_seg_end(comp_ctx, func_ctx, block, p_frame_ip);
+#endif
+        if (block->is_reachable)
+            break;
         block_prev = block->prev;
         block = aot_block_stack_pop(&func_ctx->block_stack);
 
@@ -558,7 +588,7 @@ aot_compile_op_block(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
 {
     BlockAddr block_addr_cache[BLOCK_ADDR_CACHE_SIZE][BLOCK_ADDR_CONFLICT_SIZE];
     AOTBlock *block;
-    uint8 *else_addr, *end_addr;
+    uint8 *else_addr = NULL, *end_addr = NULL;
     LLVMValueRef value;
     char name[32];
 
@@ -609,6 +639,36 @@ aot_compile_op_block(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
     }
     block->wasm_code_else = else_addr;
     block->wasm_code_end = end_addr;
+#if WASM_ENABLE_EXCE_HANDLING != 0
+    if (label_type == LABEL_TYPE_TRY) {
+        /* end_addr is the end of the try body. Walk the catch clauses to
+           the closing end or delegate of the whole try. */
+        uint8 *p = end_addr, *q;
+
+        block->wasm_code_else = NULL;
+        block->wasm_code_seg_end = end_addr;
+        while (*p == WASM_OP_CATCH || *p == WASM_OP_CATCH_ALL) {
+            q = p + 1;
+            if (*p == WASM_OP_CATCH)
+                while (*q++ & 0x80) /* skip the tag index (LEB128) */
+                    ;
+            if (!find_try_seg_end(q, frame_ip_end, &p))
+                goto fail;
+        }
+        if (*p == WASM_OP_DELEGATE) {
+            q = p + 1;
+            while (*q++ & 0x80) /* skip the label (LEB128) */
+                ;
+            /* wasm_code_end + 1 is where translation continues after the
+               block: past the delegate's label */
+            block->wasm_code_end = q - 1;
+        }
+        else {
+            bh_assert(*p == WASM_OP_END);
+            block->wasm_code_end = p;
+        }
+    }
+#endif
     block->block_index = func_ctx->block_stack.block_index[label_type];
     func_ctx->block_stack.block_index[label_type]++;
 
@@ -619,7 +679,11 @@ aot_compile_op_block(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
         }
     }
 
-    if (label_type == LABEL_TYPE_BLOCK || label_type == LABEL_TYPE_LOOP) {
+    if (label_type == LABEL_TYPE_BLOCK || label_type == LABEL_TYPE_LOOP
+#if WASM_ENABLE_EXCE_HANDLING != 0
+        || label_type == LABEL_TYPE_TRY
+#endif
+    ) {
         /* Create block */
         format_block_name(name, sizeof(name), block->block_index, label_type,
                           LABEL_BEGIN);
@@ -819,6 +883,470 @@ fail:
     return false;
 }
 
+#if WASM_ENABLE_EXCE_HANDLING != 0
+/*
+ * Legacy wasm exception handling (try/catch/catch_all/throw/rethrow/
+ * delegate), see doc/aot_exception_handling.md.
+ *
+ * A throw records the exception in the module instance and sets
+ * cur_exception, like a trap does. Every call is followed by a check of
+ * cur_exception; it branches to the dispatch block of the innermost try
+ * body around the call, or to the function return block, which returns to
+ * the caller, where the same check runs. The dispatch block reads the tag
+ * once and tests the catch clauses in order; what no clause takes goes on
+ * to the next enclosing try, or out of the function. No unwinder, no
+ * landing pads, no setjmp: the cost when nothing is thrown is the load and
+ * branch after each call, which WAMR already emits on 32-bit targets.
+ */
+
+#define AOT_CATCH_ALL ((uint32)-1)
+
+static bool
+find_try_seg_end(uint8 *start, uint8 *frame_ip_end, uint8 **p_seg_end)
+{
+    BlockAddr block_addr_cache[BLOCK_ADDR_CACHE_SIZE][BLOCK_ADDR_CONFLICT_SIZE];
+    uint8 *else_addr = NULL;
+
+    memset(block_addr_cache, 0, sizeof(block_addr_cache));
+    /* Scanning from the first opcode of a segment, the search stops at the
+       next catch, catch_all, delegate or end of the same level */
+    if (!wasm_loader_find_block_addr(NULL, (BlockAddr *)block_addr_cache,
+                                     start, frame_ip_end, LABEL_TYPE_BLOCK,
+                                     &else_addr, p_seg_end)) {
+        aot_set_last_error("find try segment end addr failed.");
+        return false;
+    }
+    return true;
+}
+
+/* The block a pending exception goes to, searching outward from `from`:
+   the dispatch block of the first try still in its body, else the
+   function return block */
+static LLVMBasicBlockRef
+get_exce_target_from(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
+                     AOTBlock *from)
+{
+    AOTBlock *b;
+    char name[32];
+
+    for (b = from; b; b = b->prev) {
+        if (b->label_type == LABEL_TYPE_TRY && !b->in_catch) {
+            if (!b->llvm_dispatch_block) {
+                snprintf(name, sizeof(name), "try%d_dispatch", b->block_index);
+                if (!(b->llvm_dispatch_block = LLVMAppendBasicBlockInContext(
+                          comp_ctx->context, func_ctx->func, name))) {
+                    aot_set_last_error("add LLVM basic block failed.");
+                    return NULL;
+                }
+            }
+            return b->llvm_dispatch_block;
+        }
+    }
+    if (!aot_create_func_return_block(comp_ctx, func_ctx))
+        return NULL;
+    return func_ctx->func_return_block;
+}
+
+/* An i32 array in the function's entry block */
+static LLVMValueRef
+build_entry_cells(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
+                  uint32 cell_num, const char *name)
+{
+    LLVMBasicBlockRef block_curr = CURR_BLOCK();
+    LLVMBasicBlockRef entry = LLVMGetEntryBasicBlock(func_ctx->func);
+    LLVMValueRef first = LLVMGetFirstInstruction(entry), cells;
+    LLVMTypeRef array_type;
+
+    if (first)
+        LLVMPositionBuilderBefore(comp_ctx->builder, first);
+    else
+        SET_BUILDER_POS(entry);
+    if (!(array_type = LLVMArrayType(I32_TYPE, cell_num ? cell_num : 1))
+        || !(cells = LLVMBuildAlloca(comp_ctx->builder, array_type, name))) {
+        aot_set_last_error("llvm build alloca failed.");
+        SET_BUILDER_POS(block_curr);
+        return NULL;
+    }
+    LLVMSetAlignment(cells, 8);
+    SET_BUILDER_POS(block_curr);
+    return cells;
+}
+
+static LLVMValueRef
+cell_ptr(AOTCompContext *comp_ctx, LLVMValueRef cells, uint32 index)
+{
+    LLVMValueRef offset = I32_CONST(index), ptr;
+
+    if (!(ptr = LLVMBuildInBoundsGEP2(comp_ctx->builder, I32_TYPE, cells,
+                                      &offset, 1, "cell"))) {
+        aot_set_last_error("llvm build gep failed.");
+        return NULL;
+    }
+    return ptr;
+}
+
+static uint32
+tag_cell_num(const WASMFuncType *tag_type)
+{
+    uint32 i, cells = 0;
+
+    for (i = 0; i < tag_type->param_count; i++)
+        cells += wasm_value_type_cell_num(tag_type->types[i]);
+    return cells;
+}
+
+static const WASMFuncType *
+get_tag_type(AOTCompContext *comp_ctx, uint32 tag_index)
+{
+    WASMModule *module = comp_ctx->comp_data->wasm_module;
+
+    /* The tag index was checked by the loader */
+    if (tag_index < module->import_tag_count)
+        return module->import_tags[tag_index].u.tag.tag_type;
+    return module->tags[tag_index - module->import_tag_count]->tag_type;
+}
+
+static bool
+call_exce_throw(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
+                LLVMValueRef tag_index, LLVMValueRef cells,
+                LLVMValueRef cell_num)
+{
+    LLVMTypeRef param_types[4], ret_type, func_type, func_ptr_type;
+    LLVMValueRef func, value, param_values[4];
+
+    param_types[0] = INT8_PTR_TYPE;
+    param_types[1] = I32_TYPE;
+    param_types[2] = INT32_PTR_TYPE;
+    param_types[3] = I32_TYPE;
+    ret_type = VOID_TYPE;
+    GET_AOT_FUNCTION(aot_exce_throw, 4);
+
+    param_values[0] = func_ctx->aot_inst;
+    param_values[1] = tag_index;
+    param_values[2] = cells;
+    param_values[3] = cell_num;
+    if (!LLVMBuildCall2(comp_ctx->builder, func_type, func, param_values, 4,
+                        "")) {
+        aot_set_last_error("llvm build call failed.");
+        goto fail;
+    }
+    return true;
+fail:
+    return false;
+}
+
+/* The try body is finished: if anything can throw into it, read the
+   pending tag in its dispatch block, which opens the catch-clause chain */
+static bool
+start_catch_chain(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
+                  AOTBlock *block)
+{
+    LLVMBasicBlockRef block_curr = CURR_BLOCK();
+    LLVMTypeRef param_types[1], ret_type, func_type, func_ptr_type;
+    LLVMValueRef func, value, param_values[1];
+
+    block->in_catch = true;
+    if (!block->llvm_dispatch_block)
+        /* Nothing in the body can throw: the catch clauses are dead */
+        return true;
+
+    SET_BUILDER_POS(block->llvm_dispatch_block);
+    param_types[0] = INT8_PTR_TYPE;
+    ret_type = I32_TYPE;
+    GET_AOT_FUNCTION(aot_exce_get_tag, 1);
+    param_values[0] = func_ctx->aot_inst;
+    if (!(block->exce_tag = LLVMBuildCall2(comp_ctx->builder, func_type, func,
+                                           param_values, 1, "exce_tag"))) {
+        aot_set_last_error("llvm build call failed.");
+        goto fail;
+    }
+    block->llvm_next_check = CURR_BLOCK();
+    SET_BUILDER_POS(block_curr);
+    return true;
+fail:
+    return false;
+}
+
+/* Close the try at its end or delegate: what no catch clause took, and
+   everything for a delegate, goes on outward */
+static bool
+finalize_try(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
+             AOTBlock *block, AOTBlock *delegate_to)
+{
+    LLVMBasicBlockRef block_curr = CURR_BLOCK(), target;
+
+    if (delegate_to) {
+        bh_assert(!block->in_catch);
+        block->in_catch = true;
+        if (block->llvm_dispatch_block) {
+            if (!(target =
+                      get_exce_target_from(comp_ctx, func_ctx, delegate_to)))
+                return false;
+            SET_BUILDER_POS(block->llvm_dispatch_block);
+            BUILD_BR(target);
+        }
+    }
+    else {
+        if (!block->in_catch
+            && !start_catch_chain(comp_ctx, func_ctx, block))
+            return false;
+        if (block->llvm_next_check) {
+            if (!(target = get_exce_target_from(comp_ctx, func_ctx,
+                                                block->prev)))
+                return false;
+            SET_BUILDER_POS(block->llvm_next_check);
+            BUILD_BR(target);
+            block->llvm_next_check = NULL;
+        }
+    }
+    block->try_finalized = true;
+    SET_BUILDER_POS(block_curr);
+    return true;
+fail:
+    return false;
+}
+
+/* Leave the current segment of a try for its end, as else does for if */
+static bool
+finish_try_segment(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
+                   AOTBlock *block)
+{
+    LLVMValueRef value;
+    char name[32];
+    uint32 i, result_index;
+
+    if (!block->llvm_end_block) {
+        format_block_name(name, sizeof(name), block->block_index,
+                          block->label_type, LABEL_END);
+        CREATE_BLOCK(block->llvm_end_block, name);
+        MOVE_BLOCK_AFTER_CURR(block->llvm_end_block);
+    }
+    CREATE_RESULT_VALUE_PHIS(block);
+    for (i = 0; i < block->result_count; i++) {
+        result_index = block->result_count - 1 - i;
+        POP(value, block->result_types[result_index]);
+        ADD_TO_RESULT_PHIS(block, value, result_index);
+    }
+    if (comp_ctx->aot_frame) {
+        bh_assert(block->frame_sp_begin == comp_ctx->aot_frame->sp);
+    }
+    BUILD_BR(block->llvm_end_block);
+    block->is_reachable = true;
+    return true;
+fail:
+    return false;
+}
+
+bool
+aot_compile_op_catch(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
+                     uint32 tag_index, uint8 **p_frame_ip, uint8 *frame_ip_end)
+{
+    AOTBlock *block = func_ctx->block_stack.block_list_end;
+    AOTCompFrame *aot_frame = comp_ctx->aot_frame;
+    LLVMBasicBlockRef catch_block, next_block;
+    LLVMTypeRef param_types[3], ret_type, func_type, func_ptr_type;
+    LLVMValueRef func, value, param_values[3], cond, ptr;
+    const WASMFuncType *tag_type = NULL;
+    uint32 capacity = comp_ctx->exce_max_cell_num, i, cell;
+    char name[48];
+
+    if (!block || block->label_type != LABEL_TYPE_TRY
+        || block->try_finalized) {
+        aot_set_last_error("Invalid WASM block type.");
+        return false;
+    }
+
+    if (!block->seg_unreachable
+        && !finish_try_segment(comp_ctx, func_ctx, block))
+        return false;
+
+    /* Start the clause with an empty operand stack, as else does */
+    aot_value_stack_destroy(comp_ctx, &block->value_stack);
+    if (aot_frame) {
+        clear_frame_locals(aot_frame);
+        restore_frame_sp_for_op_else(block, aot_frame);
+    }
+    block->seg_unreachable = false;
+    aot_checked_addr_list_destroy(func_ctx);
+
+    if (!block->in_catch && !start_catch_chain(comp_ctx, func_ctx, block))
+        return false;
+
+    snprintf(name, sizeof(name), "try%d_catch%d", block->block_index,
+             block->catch_index);
+    CREATE_BLOCK(catch_block, name);
+    if (block->llvm_next_check) {
+        SET_BUILDER_POS(block->llvm_next_check);
+        if (tag_index == AOT_CATCH_ALL)
+            /* every wasm exception, but no trap (tag -1) */
+            BUILD_ICMP(LLVMIntSGE, block->exce_tag, I32_ZERO, cond,
+                       "is_exce");
+        else
+            BUILD_ICMP(LLVMIntEQ, block->exce_tag, I32_CONST(tag_index), cond,
+                       "is_tag");
+        snprintf(name, sizeof(name), "try%d_next%d", block->block_index,
+                 block->catch_index);
+        CREATE_BLOCK(next_block, name);
+        BUILD_COND_BR(cond, catch_block, next_block);
+        block->llvm_next_check = next_block;
+    }
+    /* else: no exception reaches this try, catch_block stays dead code */
+    block->catch_index++;
+    SET_BUILDER_POS(catch_block);
+
+    /* Take the exception: [tag, cell count, cells...] */
+    if (!block->exce_rec
+        && !(block->exce_rec = build_entry_cells(comp_ctx, func_ctx,
+                                                 2 + capacity, "exce_rec")))
+        return false;
+    param_types[0] = INT8_PTR_TYPE;
+    param_types[1] = INT32_PTR_TYPE;
+    param_types[2] = I32_TYPE;
+    ret_type = VOID_TYPE;
+    GET_AOT_FUNCTION(aot_exce_catch, 3);
+    param_values[0] = func_ctx->aot_inst;
+    param_values[1] = block->exce_rec;
+    param_values[2] = I32_CONST(capacity);
+    if (!LLVMBuildCall2(comp_ctx->builder, func_type, func, param_values, 3,
+                        "")) {
+        aot_set_last_error("llvm build call failed.");
+        goto fail;
+    }
+
+    /* Push the payload */
+    if (tag_index != AOT_CATCH_ALL) {
+        tag_type = get_tag_type(comp_ctx, tag_index);
+        for (i = 0, cell = 2; i < tag_type->param_count; i++) {
+            uint8 type = tag_type->types[i];
+            if (!(ptr = cell_ptr(comp_ctx, block->exce_rec, cell))
+                || !(value = LLVMBuildLoad2(comp_ctx->builder,
+                                            TO_LLVM_TYPE(type), ptr,
+                                            "exce_val"))) {
+                aot_set_last_error("llvm build load failed.");
+                goto fail;
+            }
+            LLVMSetAlignment(value, 4);
+            PUSH(value, type);
+            cell += wasm_value_type_cell_num(type);
+        }
+    }
+
+    return find_try_seg_end(*p_frame_ip, frame_ip_end,
+                            &block->wasm_code_seg_end);
+fail:
+    return false;
+}
+
+bool
+aot_compile_op_delegate(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
+                        uint32 depth, uint8 **p_frame_ip)
+{
+    AOTBlock *block = func_ctx->block_stack.block_list_end, *target;
+
+    if (!block || block->label_type != LABEL_TYPE_TRY || block->in_catch) {
+        aot_set_last_error("Invalid WASM block type.");
+        return false;
+    }
+    /* The label counts from the block around the try */
+    if (!(target = get_target_block(func_ctx, depth + 1)))
+        return false;
+    if (!finalize_try(comp_ctx, func_ctx, block, target))
+        return false;
+    if (block->seg_unreachable)
+        return handle_next_reachable_block(comp_ctx, func_ctx, p_frame_ip);
+    return aot_compile_op_end(comp_ctx, func_ctx, p_frame_ip);
+}
+
+bool
+aot_compile_op_throw(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
+                     uint32 tag_index, uint8 **p_frame_ip)
+{
+    const WASMFuncType *tag_type = get_tag_type(comp_ctx, tag_index);
+    uint32 cell_num = tag_cell_num(tag_type), cell, i;
+    LLVMValueRef value, ptr, cells;
+    LLVMBasicBlockRef target;
+
+    if (!func_ctx->exce_throw_cells
+        && !(func_ctx->exce_throw_cells =
+                 build_entry_cells(comp_ctx, func_ctx,
+                                   comp_ctx->exce_max_cell_num, "exce_cells")))
+        return false;
+    cells = func_ctx->exce_throw_cells;
+
+    /* Store the payload, last parameter first */
+    cell = cell_num;
+    for (i = tag_type->param_count; i > 0; i--) {
+        uint8 type = tag_type->types[i - 1];
+        LLVMValueRef store;
+        cell -= wasm_value_type_cell_num(type);
+        POP(value, type);
+        if (!(ptr = cell_ptr(comp_ctx, cells, cell)))
+            return false;
+        if (!(store = LLVMBuildStore(comp_ctx->builder, value, ptr))) {
+            aot_set_last_error("llvm build store failed.");
+            return false;
+        }
+        LLVMSetAlignment(store, 4);
+    }
+
+    if (!call_exce_throw(comp_ctx, func_ctx, I32_CONST(tag_index), cells,
+                         I32_CONST(cell_num))
+        || !(target = aot_get_exce_target(comp_ctx, func_ctx)))
+        return false;
+    BUILD_BR(target);
+    return handle_next_reachable_block(comp_ctx, func_ctx, p_frame_ip);
+fail:
+    return false;
+}
+
+bool
+aot_compile_op_rethrow(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
+                       uint32 depth, uint8 **p_frame_ip)
+{
+    AOTBlock *block;
+    LLVMValueRef ptr, tag_index, cell_num, cells;
+    LLVMBasicBlockRef target;
+
+    if (!(block = get_target_block(func_ctx, depth)))
+        return false;
+    if (block->label_type != LABEL_TYPE_TRY || !block->in_catch
+        || !block->exce_rec) {
+        aot_set_last_error("rethrow target is not a catch clause.");
+        return false;
+    }
+    if (!(ptr = cell_ptr(comp_ctx, block->exce_rec, 0))
+        || !(tag_index =
+                 LLVMBuildLoad2(comp_ctx->builder, I32_TYPE, ptr, "tag"))
+        || !(ptr = cell_ptr(comp_ctx, block->exce_rec, 1))
+        || !(cell_num =
+                 LLVMBuildLoad2(comp_ctx->builder, I32_TYPE, ptr, "cell_num"))
+        || !(cells = cell_ptr(comp_ctx, block->exce_rec, 2))) {
+        aot_set_last_error("llvm build load failed.");
+        return false;
+    }
+    if (!call_exce_throw(comp_ctx, func_ctx, tag_index, cells, cell_num)
+        || !(target = aot_get_exce_target(comp_ctx, func_ctx)))
+        return false;
+    BUILD_BR(target);
+    return handle_next_reachable_block(comp_ctx, func_ctx, p_frame_ip);
+fail:
+    return false;
+}
+#endif /* end of WASM_ENABLE_EXCE_HANDLING != 0 */
+
+LLVMBasicBlockRef
+aot_get_exce_target(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx)
+{
+#if WASM_ENABLE_EXCE_HANDLING != 0
+    return get_exce_target_from(comp_ctx, func_ctx,
+                                func_ctx->block_stack.block_list_end);
+#else
+    if (!aot_create_func_return_block(comp_ctx, func_ctx))
+        return NULL;
+    return func_ctx->func_return_block;
+#endif
+}
+
 bool
 aot_compile_op_end(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
                    uint8 **p_frame_ip)
@@ -834,6 +1362,16 @@ aot_compile_op_end(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
         aot_set_last_error("WASM block stack underflow.");
         return false;
     }
+
+#if WASM_ENABLE_EXCE_HANDLING != 0
+    if (block->label_type == LABEL_TYPE_TRY && !block->try_finalized) {
+        if (!finalize_try(comp_ctx, func_ctx, block, NULL))
+            return false;
+        if (block->seg_unreachable)
+            /* The last segment does not fall through to the end */
+            return handle_next_reachable_block(comp_ctx, func_ctx, p_frame_ip);
+    }
+#endif
 
     /* Create the end block */
     if (!block->llvm_end_block) {

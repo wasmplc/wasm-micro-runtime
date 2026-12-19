@@ -36,8 +36,22 @@ is_win_platform(AOTCompContext *comp_ctx)
     return ret;
 }
 
-static bool
-create_func_return_block(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx)
+/* Whether a call must be followed by a check for a pending exception: when
+   traps return (software bounds checks, Windows), and in modules that throw
+   wasm exceptions, whose unwinding always returns frame by frame */
+#if WASM_ENABLE_EXCE_HANDLING != 0
+#define EXCE_CALL_CHECK(comp_ctx) ((comp_ctx)->enable_exce_handling)
+#define NEED_CALL_CHECK(comp_ctx)                                    \
+    ((comp_ctx)->enable_bound_check || is_win_platform(comp_ctx) \
+     || (comp_ctx)->enable_exce_handling)
+#else
+#define EXCE_CALL_CHECK(comp_ctx) false
+#define NEED_CALL_CHECK(comp_ctx) \
+    ((comp_ctx)->enable_bound_check || is_win_platform(comp_ctx))
+#endif
+
+bool
+aot_create_func_return_block(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx)
 {
     LLVMBasicBlockRef block_curr = LLVMGetInsertBlock(comp_ctx->builder);
     AOTFuncType *aot_func_type = func_ctx->aot_func->func_type;
@@ -53,7 +67,15 @@ create_func_return_block(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx)
         /* Create return IR */
         LLVMPositionBuilderAtEnd(comp_ctx->builder,
                                  func_ctx->func_return_block);
-        if (!comp_ctx->enable_bound_check) {
+        if (!comp_ctx->enable_bound_check
+#if WASM_ENABLE_EXCE_HANDLING != 0
+            /* A wasm exception unwinds frame by frame through these
+               returns, so outer frames can catch it: never re-raise it
+               through the hardware trap path, which would leave all wasm
+               frames at once */
+            && !comp_ctx->enable_exce_handling
+#endif
+        ) {
             if (!aot_emit_exception(comp_ctx, func_ctx, EXCE_ALREADY_THROWN,
                                     false, NULL, NULL)) {
                 return false;
@@ -73,11 +95,12 @@ create_func_return_block(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx)
 static bool
 check_exception_thrown(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx)
 {
-    LLVMBasicBlockRef block_curr, check_exce_succ;
+    LLVMBasicBlockRef block_curr, check_exce_succ, exce_target;
     LLVMValueRef value, cmp;
 
-    /* Create function return block if it isn't created */
-    if (!create_func_return_block(comp_ctx, func_ctx))
+    /* Where a pending exception goes: the dispatch block of the innermost
+       enclosing try body, else the function return block */
+    if (!(exce_target = aot_get_exce_target(comp_ctx, func_ctx)))
         return false;
 
     /* Load the first byte of aot_module_inst->cur_exception, and check
@@ -103,7 +126,7 @@ check_exception_thrown(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx)
     LLVMPositionBuilderAtEnd(comp_ctx->builder, block_curr);
     /* Create condition br */
     if (!LLVMBuildCondBr(comp_ctx->builder, cmp, check_exce_succ,
-                         func_ctx->func_return_block)) {
+                         exce_target)) {
         aot_set_last_error("llvm build cond br failed.");
         return false;
     }
@@ -117,11 +140,10 @@ static bool
 check_call_return(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
                   LLVMValueRef res)
 {
-    LLVMBasicBlockRef block_curr, check_call_succ;
+    LLVMBasicBlockRef block_curr, check_call_succ, exce_target;
     LLVMValueRef cmp;
 
-    /* Create function return block if it isn't created */
-    if (!create_func_return_block(comp_ctx, func_ctx))
+    if (!(exce_target = aot_get_exce_target(comp_ctx, func_ctx)))
         return false;
 
     if (!(cmp = LLVMBuildICmp(comp_ctx->builder, LLVMIntNE, res, I8_ZERO,
@@ -143,7 +165,7 @@ check_call_return(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
     LLVMPositionBuilderAtEnd(comp_ctx->builder, block_curr);
     /* Create condition br */
     if (!LLVMBuildCondBr(comp_ctx->builder, cmp, check_call_succ,
-                         func_ctx->func_return_block)) {
+                         exce_target)) {
         aot_set_last_error("llvm build cond br failed.");
         return false;
     }
@@ -443,7 +465,7 @@ call_aot_invoke_c_api_native(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
     }
 
     /* Check whether exception was thrown when executing the function */
-    if (comp_ctx->enable_bound_check
+    if ((comp_ctx->enable_bound_check || EXCE_CALL_CHECK(comp_ctx))
         && !check_call_return(comp_ctx, func_ctx, res)) {
         goto fail;
     }
@@ -1248,7 +1270,7 @@ check_app_addr_and_convert(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
     }
 
     /* Check whether exception was thrown when executing the function */
-    if ((comp_ctx->enable_bound_check || is_win_platform(comp_ctx))
+    if (NEED_CALL_CHECK(comp_ctx)
         && !check_call_return(comp_ctx, func_ctx, res)) {
         return false;
     }
@@ -1665,7 +1687,7 @@ aot_compile_op_call(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
                     goto fail;
                 /* Check whether there was exception thrown when executing
                    the function */
-                if ((comp_ctx->enable_bound_check || is_win_platform(comp_ctx))
+                if (NEED_CALL_CHECK(comp_ctx)
                     && !check_call_return(comp_ctx, func_ctx, res))
                     goto fail;
             }
@@ -1816,7 +1838,7 @@ aot_compile_op_call(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
         /* Check whether there was exception thrown when executing
            the function */
         if (!tail_call
-            && (comp_ctx->enable_bound_check || is_win_platform(comp_ctx))
+            && NEED_CALL_CHECK(comp_ctx)
             && !check_exception_thrown(comp_ctx, func_ctx))
             goto fail;
     }
@@ -2624,7 +2646,7 @@ aot_compile_op_call_indirect(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
         goto fail;
 
     /* Check whether exception was thrown when executing the function */
-    if ((comp_ctx->enable_bound_check || is_win_platform(comp_ctx))
+    if (NEED_CALL_CHECK(comp_ctx)
         && !check_call_return(comp_ctx, func_ctx, res))
         goto fail;
 
@@ -2682,7 +2704,7 @@ aot_compile_op_call_indirect(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
     }
 
     /* Check whether exception was thrown when executing the function */
-    if ((comp_ctx->enable_bound_check || is_win_platform(comp_ctx))
+    if (NEED_CALL_CHECK(comp_ctx)
         && !check_exception_thrown(comp_ctx, func_ctx))
         goto fail;
 
@@ -3112,7 +3134,7 @@ aot_compile_op_call_ref(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
         goto fail;
 
     /* Check whether exception was thrown when executing the function */
-    if (comp_ctx->enable_bound_check
+    if ((comp_ctx->enable_bound_check || EXCE_CALL_CHECK(comp_ctx))
         && !check_call_return(comp_ctx, func_ctx, res))
         goto fail;
 
@@ -3190,7 +3212,7 @@ aot_compile_op_call_ref(AOTCompContext *comp_ctx, AOTFuncContext *func_ctx,
 
     /* Check whether exception was thrown when executing the function */
     if (!tail_call
-        && (comp_ctx->enable_bound_check || is_win_platform(comp_ctx))
+        && NEED_CALL_CHECK(comp_ctx)
         && !check_exception_thrown(comp_ctx, func_ctx))
         goto fail;
 

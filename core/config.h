@@ -611,6 +611,14 @@ unless used elsewhere */
 #define WASM_ENABLE_TAGS 0
 #endif
 
+/* Runtime support for AOT code that uses (legacy) wasm exception handling:
+   three small helpers that AOT code calls on the throw/catch path only.
+   Independent of WASM_ENABLE_EXCE_HANDLING, which is the interpreter and
+   loader support (and must be on in the AOT compiler). */
+#ifndef WASM_ENABLE_AOT_EXCE_HANDLING
+#define WASM_ENABLE_AOT_EXCE_HANDLING 1
+#endif
+
 #ifndef WASM_ENABLE_SGX_IPFS
 #define WASM_ENABLE_SGX_IPFS 0
 #endif
