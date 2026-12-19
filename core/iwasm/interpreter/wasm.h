@@ -681,6 +681,39 @@ typedef struct WASMImport {
     } u;
 } WASMImport;
 
+#if WASM_ENABLE_EXCE_HANDLING != 0 && WASM_ENABLE_FAST_INTERP != 0
+/* One `catch $tag` clause of a try region (fast interpreter). */
+typedef struct WASMFastEHCatch {
+    uint32 tag_index;
+    /* First instruction of the clause's body in the compiled code. */
+    uint8 *handler_pc;
+    /* Where each of the tag's params goes in the frame (one offset per
+       param, in param order): the slots the loader gave the values the
+       clause starts with. */
+    int16 *param_offsets;
+} WASMFastEHCatch;
+
+/* One `try` region (fast interpreter). The body is [body_start,
+   body_end) in the compiled code; the clauses lie outside it, so an
+   exception raised in a clause goes outward. */
+typedef struct WASMFastEHRegion {
+    uint8 *body_start;
+    uint8 *body_end;
+    /* Where the search goes when no clause takes the exception: the
+       enclosing region whose body contains this one, or for `delegate`
+       the region the delegate names; -1 is the caller. */
+    int32 next;
+    bool is_delegate;
+    uint32 catch_count;
+    WASMFastEHCatch *catches;
+    uint8 *catch_all_pc;
+    /* The caught exception, kept for `rethrow`: frame slots
+       [record_offset, +1 + the module's largest tag) hold the tag index,
+       then its payload. -1 when the region has no clause. */
+    int32 record_offset;
+} WASMFastEHRegion;
+#endif
+
 struct WASMFunction {
 #if WASM_ENABLE_CUSTOM_NAME_SECTION != 0
     char *field_name;
@@ -722,6 +755,14 @@ struct WASMFunction {
 
 #if WASM_ENABLE_EXCE_HANDLING != 0
     uint32 exception_handler_count;
+#if WASM_ENABLE_FAST_INTERP != 0
+    /* The function's try regions, in source order (fast interpreter,
+       doc/fast_interp_exception_handling.md): an exception at a code
+       position is handled by the innermost region whose body contains it.
+       Built by the loader; nothing runs at a try at run time. */
+    uint32 fast_eh_count;
+    struct WASMFastEHRegion *fast_eh;
+#endif
 #endif
 
 #if WASM_ENABLE_FAST_JIT != 0 || WASM_ENABLE_JIT != 0 \

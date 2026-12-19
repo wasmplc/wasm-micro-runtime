@@ -5,6 +5,8 @@ Conformance-tested on x86-64 and i386, run on an ESP32-S3 (see "Testing"
 and "Results"). Upstream WAMR has exception handling only in the classic
 interpreter; AOT support is open as
 [#3753](https://github.com/bytecodealliance/wasm-micro-runtime/issues/3753).
+The fast interpreter's support, with the same design, is described in
+[fast_interp_exception_handling.md](fast_interp_exception_handling.md).
 
 ## Scope
 

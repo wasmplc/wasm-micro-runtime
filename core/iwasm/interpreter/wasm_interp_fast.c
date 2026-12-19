@@ -1492,6 +1492,159 @@ get_global_addr(uint8 *global_data, WASMGlobalInstance *global)
 #endif
 }
 
+#if WASM_ENABLE_EXCE_HANDLING != 0
+/* Exception handling (doc/fast_interp_exception_handling.md). */
+
+static WASMFuncType *
+fast_eh_tag_type(const WASMModule *module, uint32 tag_index)
+{
+    if (tag_index < module->import_tag_count)
+        return module->import_tags[tag_index].u.tag.tag_type;
+    return module->tags[tag_index - module->import_tag_count]->tag_type;
+}
+
+/* The innermost try region whose body contains `pc`, or -1. Regions are in
+   source order and nest, so the last one that contains it is the
+   innermost. Only an exception gets here. */
+static int32
+fast_eh_innermost(const WASMFunction *func, const uint8 *pc)
+{
+    int32 found = -1;
+    uint32 i;
+
+    for (i = 0; i < func->fast_eh_count; i++) {
+        if (func->fast_eh[i].body_start <= pc && pc < func->fast_eh[i].body_end)
+            found = (int32)i;
+    }
+    return found;
+}
+
+/* Raise an exception at frame_ip (just past a THROW or RETHROW opcode) in
+   `frame`, find its handler and set the handler's frame up to resume
+   there. Returns that frame, its ip at the handler, with the frames above
+   it freed; or NULL, the exception set, when no frame up to the host call
+   handles it (the frames are then left as for a trap). Kept out of the
+   interpreter loop so that code which never throws is compiled as without
+   exception handling. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static WASMInterpFrame *
+fast_eh_raise(WASMModuleInstance *module, WASMExecEnv *exec_env,
+              WASMInterpFrame *frame, uint8 *frame_ip, bool rethrow)
+{
+    WASMModule *wmodule = module->module;
+    WASMFunction *func = frame->function->u.func;
+    WASMFuncType *tag_type;
+    WASMInterpFrame *child = NULL;
+    /* the payload goes just above the frames: freeing frames while
+       unwinding leaves it intact */
+    uint32 *buf = (uint32 *)exec_env->wasm_stack.top;
+    uint8 *pc = frame_ip - 1;
+    uint32 tag, k, p_i, pos, n;
+
+    if (rethrow) {
+        /* RETHROW <region:u32>: the exception that region's clause caught,
+           from its record */
+        WASMFastEHRegion *region = &func->fast_eh[read_uint32(frame_ip)];
+        uint32 *record = frame->lp + region->record_offset;
+
+        tag = record[0];
+        tag_type = fast_eh_tag_type(wmodule, tag);
+        if ((uint8 *)(buf + tag_type->param_cell_num)
+            > exec_env->wasm_stack.top_boundary) {
+            wasm_set_exception(module, "wasm operand stack overflow");
+            return NULL;
+        }
+        for (k = 0; k < tag_type->param_cell_num; k++)
+            buf[k] = record[1 + k];
+    }
+    else {
+        /* THROW <tag:u32> <offset:i16 of each param, last first> */
+        tag = read_uint32(frame_ip);
+        tag_type = fast_eh_tag_type(wmodule, tag);
+        if ((uint8 *)(buf + tag_type->param_cell_num)
+            > exec_env->wasm_stack.top_boundary) {
+            wasm_set_exception(module, "wasm operand stack overflow");
+            return NULL;
+        }
+        pos = tag_type->param_cell_num;
+        for (p_i = tag_type->param_count; p_i > 0; p_i--) {
+            /* negative for a constant */
+            int32 off = (int32)GET_OFFSET();
+            n = wasm_value_type_cell_num(tag_type->types[p_i - 1]);
+            pos -= n;
+            for (k = 0; k < n; k++)
+                buf[pos + k] = frame->lp[off + (int32)k];
+        }
+    }
+
+    /* In each frame, from the innermost region containing the position
+       outward (a delegate region forwards; a region without a matching
+       clause goes to its enclosing one), then the caller at its call. A
+       trap never gets here: it is not an exception. */
+    for (;;) {
+        int32 r = fast_eh_innermost(func, pc);
+
+        while (r >= 0) {
+            WASMFastEHRegion *region = &func->fast_eh[r];
+
+            if (!region->is_delegate) {
+                WASMFastEHCatch *clause = NULL;
+                uint32 j;
+
+                for (j = 0; j < region->catch_count; j++) {
+                    if (region->catches[j].tag_index == tag) {
+                        clause = &region->catches[j];
+                        break;
+                    }
+                }
+                if (clause || region->catch_all_pc) {
+                    uint32 *record = frame->lp + region->record_offset;
+
+                    /* the record, for rethrow */
+                    record[0] = tag;
+                    for (k = 0; k < tag_type->param_cell_num; k++)
+                        record[1 + k] = buf[k];
+                    if (clause) {
+                        /* the values the clause starts with */
+                        pos = 0;
+                        for (p_i = 0; p_i < tag_type->param_count; p_i++) {
+                            int32 dst = (int32)clause->param_offsets[p_i];
+                            n = wasm_value_type_cell_num(tag_type->types[p_i]);
+                            for (k = 0; k < n; k++)
+                                frame->lp[dst + (int32)k] = buf[pos + k];
+                            pos += n;
+                        }
+                        frame->ip = clause->handler_pc;
+                    }
+                    else {
+                        frame->ip = region->catch_all_pc;
+                    }
+                    if (child) {
+                        wasm_exec_env_free_wasm_frame(exec_env, child);
+                        wasm_exec_env_set_cur_frame(exec_env,
+                                                    (WASMRuntimeFrame *)frame);
+                    }
+                    return frame;
+                }
+            }
+            r = region->next;
+        }
+        if (!frame->prev_frame->ip) {
+            /* out of this call from the host */
+            wasm_set_exception(module, "uncaught wasm exception");
+            return NULL;
+        }
+        child = frame;
+        frame = frame->prev_frame;
+        func = frame->function->u.func;
+        /* the caller's position is just after its call */
+        pc = frame->ip - 1;
+    }
+}
+#endif
+
 static void
 wasm_interp_call_func_bytecode(WASMModuleInstance *module,
                                WASMExecEnv *exec_env,
@@ -1836,14 +1989,42 @@ wasm_interp_call_func_bytecode(WASMModuleInstance *module,
             }
 
 #if WASM_ENABLE_EXCE_HANDLING != 0
-            HANDLE_OP(WASM_OP_TRY)
+            /* Exception handling (doc/fast_interp_exception_handling.md).
+               try and delegate compile to no code; catch and catch_all
+               are reached only at the end of the segment before them,
+               where they jump to the try's end, like else. */
             HANDLE_OP(WASM_OP_CATCH)
-            HANDLE_OP(WASM_OP_THROW)
-            HANDLE_OP(WASM_OP_RETHROW)
-            HANDLE_OP(WASM_OP_DELEGATE)
             HANDLE_OP(WASM_OP_CATCH_ALL)
+            {
+                frame_ip = (uint8 *)LOAD_PTR(frame_ip);
+                HANDLE_OP_END();
+            }
+
+            HANDLE_OP(WASM_OP_THROW)
+            {
+                WASMInterpFrame *handler =
+                    fast_eh_raise(module, exec_env, frame, frame_ip, false);
+                if (!handler)
+                    goto got_exception;
+                RECOVER_CONTEXT(handler);
+                HANDLE_OP_END();
+            }
+
+            HANDLE_OP(WASM_OP_RETHROW)
+            {
+                WASMInterpFrame *handler =
+                    fast_eh_raise(module, exec_env, frame, frame_ip, true);
+                if (!handler)
+                    goto got_exception;
+                RECOVER_CONTEXT(handler);
+                HANDLE_OP_END();
+            }
+
+            HANDLE_OP(WASM_OP_TRY)
+            HANDLE_OP(WASM_OP_DELEGATE)
             HANDLE_OP(EXT_OP_TRY)
             {
+                /* never emitted */
                 wasm_set_exception(module, "unsupported opcode");
                 goto got_exception;
             }

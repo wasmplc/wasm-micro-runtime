@@ -7126,6 +7126,103 @@ fail:
     return NULL;
 }
 
+#if WASM_ENABLE_EXCE_HANDLING != 0 && WASM_ENABLE_FAST_INTERP != 0
+/* Exception handling in the fast interpreter: the try regions table.
+ * doc/fast_interp_exception_handling.md. */
+
+static void
+fast_eh_free(WASMFunction *func)
+{
+    uint32 i, j;
+
+    if (!func->fast_eh)
+        return;
+    for (i = 0; i < func->fast_eh_count; i++) {
+        WASMFastEHRegion *region = &func->fast_eh[i];
+        for (j = 0; j < region->catch_count; j++) {
+            if (region->catches[j].param_offsets)
+                wasm_runtime_free(region->catches[j].param_offsets);
+        }
+        if (region->catches)
+            wasm_runtime_free(region->catches);
+    }
+    wasm_runtime_free(func->fast_eh);
+    func->fast_eh = NULL;
+    func->fast_eh_count = 0;
+}
+
+static WASMFuncType *
+fast_eh_tag_type(const WASMModule *module, uint32 tag_index)
+{
+    if (tag_index < module->import_tag_count)
+        return module->import_tags[tag_index].u.tag.tag_type;
+    return module->tags[tag_index - module->import_tag_count]->tag_type;
+}
+
+/* The largest payload of any tag in the module, in cells: the size of a
+   region's rethrow record, less the tag index. */
+static uint32
+fast_eh_max_tag_cells(const WASMModule *module)
+{
+    uint32 i, max = 0;
+
+    for (i = 0; i < module->import_tag_count + module->tag_count; i++) {
+        WASMFuncType *type = fast_eh_tag_type(module, i);
+        if (type->param_cell_num > max)
+            max = type->param_cell_num;
+    }
+    return max;
+}
+
+/* A new region (first pass only), its index returned in *p_idx. */
+static bool
+fast_eh_add_region(WASMFunction *func, int32 next, int32 *p_idx,
+                   char *error_buf, uint32 error_buf_size)
+{
+    WASMFastEHRegion *regions;
+    uint64 size = sizeof(WASMFastEHRegion) * ((uint64)func->fast_eh_count + 1);
+
+    if (!(regions = loader_malloc(size, error_buf, error_buf_size)))
+        return false;
+    if (func->fast_eh) {
+        bh_memcpy_s(regions, (uint32)size, func->fast_eh,
+                    (uint32)(sizeof(WASMFastEHRegion) * func->fast_eh_count));
+        wasm_runtime_free(func->fast_eh);
+    }
+    func->fast_eh = regions;
+    regions[func->fast_eh_count].next = next;
+    regions[func->fast_eh_count].record_offset = -1;
+    *p_idx = (int32)func->fast_eh_count++;
+    return true;
+}
+
+/* A new `catch $tag` clause of a region (first pass only). */
+static bool
+fast_eh_add_catch(WASMFastEHRegion *region, uint32 tag_index,
+                  uint32 param_count, char *error_buf, uint32 error_buf_size)
+{
+    WASMFastEHCatch *catches;
+    uint64 size = sizeof(WASMFastEHCatch) * ((uint64)region->catch_count + 1);
+
+    if (!(catches = loader_malloc(size, error_buf, error_buf_size)))
+        return false;
+    if (region->catches) {
+        bh_memcpy_s(catches, (uint32)size, region->catches,
+                    (uint32)(sizeof(WASMFastEHCatch) * region->catch_count));
+        wasm_runtime_free(region->catches);
+    }
+    region->catches = catches;
+    catches[region->catch_count].tag_index = tag_index;
+    if (param_count > 0
+        && !(catches[region->catch_count].param_offsets = loader_malloc(
+                 sizeof(int16) * (uint64)param_count, error_buf,
+                 error_buf_size)))
+        return false;
+    region->catch_count++;
+    return true;
+}
+#endif /* WASM_ENABLE_EXCE_HANDLING != 0 && WASM_ENABLE_FAST_INTERP != 0 */
+
 void
 wasm_loader_unload(WASMModule *module)
 {
@@ -7177,6 +7274,9 @@ wasm_loader_unload(WASMModule *module)
                     wasm_runtime_free(module->functions[i]->code_compiled);
                 if (module->functions[i]->consts)
                     wasm_runtime_free(module->functions[i]->consts);
+#if WASM_ENABLE_EXCE_HANDLING != 0
+                fast_eh_free(module->functions[i]);
+#endif
 #endif
 #if WASM_ENABLE_FAST_JIT != 0
                 if (module->functions[i]->fast_jit_jitted_code) {
@@ -8283,6 +8383,12 @@ typedef struct BranchBlock {
      * to copy the stack operands to the loop block's arguments in
      * wasm_loader_emit_br_info for opcode br. */
     uint16 start_dynamic_offset;
+#if WASM_ENABLE_EXCE_HANDLING != 0
+    /* For a try: its region in func->fast_eh, and how many of its
+       clauses this pass has compiled. */
+    int32 fast_eh_idx;
+    uint32 fast_eh_clause;
+#endif
 #endif
 
     /* Indicate the operand stack is in polymorphic state.
@@ -10289,12 +10395,22 @@ fail:
 
 #if WASM_ENABLE_FAST_INTERP != 0
 
+/* A catch or catch_all clause ends the segment before it the way `else`
+   ends an if's: the try block is still open and its stack is reset next. */
+#if WASM_ENABLE_EXCE_HANDLING != 0
+#define RESERVE_ELSE_LIKE(opcode)                                \
+    ((opcode) == WASM_OP_ELSE || (opcode) == WASM_OP_CATCH \
+     || (opcode) == WASM_OP_CATCH_ALL)
+#else
+#define RESERVE_ELSE_LIKE(opcode) ((opcode) == WASM_OP_ELSE)
+#endif
+
 static bool
 reserve_block_ret(WASMLoaderContext *loader_ctx, uint8 opcode,
                   bool disable_emit, char *error_buf, uint32 error_buf_size)
 {
     int16 operand_offset = 0;
-    BranchBlock *block = (opcode == WASM_OP_ELSE) ? loader_ctx->frame_csp - 1
+    BranchBlock *block = (RESERVE_ELSE_LIKE(opcode)) ? loader_ctx->frame_csp - 1
                                                   : loader_ctx->frame_csp;
     BlockType *block_type = &block->block_type;
     uint8 *return_types = NULL;
@@ -10320,7 +10436,7 @@ reserve_block_ret(WASMLoaderContext *loader_ctx, uint8 opcode,
         uint8 cell = (uint8)wasm_value_type_cell_num(return_types[0]);
         if (block->dynamic_offset != *(loader_ctx->frame_offset - cell)) {
             /* insert op_copy before else opcode */
-            if (opcode == WASM_OP_ELSE)
+            if (RESERVE_ELSE_LIKE(opcode))
                 skip_label();
 #if WASM_ENABLE_SIMDE != 0
             if (cell == 4) {
@@ -10334,7 +10450,7 @@ reserve_block_ret(WASMLoaderContext *loader_ctx, uint8 opcode,
             emit_operand(loader_ctx, *(loader_ctx->frame_offset - cell));
             emit_operand(loader_ctx, block->dynamic_offset);
 
-            if (opcode == WASM_OP_ELSE) {
+            if (RESERVE_ELSE_LIKE(opcode)) {
                 *(loader_ctx->frame_offset - cell) = block->dynamic_offset;
             }
             else {
@@ -10343,7 +10459,7 @@ reserve_block_ret(WASMLoaderContext *loader_ctx, uint8 opcode,
                 PUSH_OFFSET_TYPE(return_types[0]);
                 wasm_loader_emit_backspace(loader_ctx, sizeof(int16));
             }
-            if (opcode == WASM_OP_ELSE)
+            if (RESERVE_ELSE_LIKE(opcode))
                 emit_label(opcode);
         }
         return true;
@@ -10417,7 +10533,7 @@ reserve_block_ret(WASMLoaderContext *loader_ctx, uint8 opcode,
         dst_offsets = (uint16 *)(src_offsets + value_count);
 
         /* insert op_copy before else opcode */
-        if (opcode == WASM_OP_ELSE)
+        if (RESERVE_ELSE_LIKE(opcode))
             skip_label();
         emit_label(EXT_OP_COPY_STACK_VALUES);
         /* Part a) */
@@ -10466,7 +10582,7 @@ reserve_block_ret(WASMLoaderContext *loader_ctx, uint8 opcode,
                 }
             }
 
-            if (opcode == WASM_OP_ELSE) {
+            if (RESERVE_ELSE_LIKE(opcode)) {
                 if (cell == 4) {
                     for (int k = 0; k < cell; k++) {
                         *(frame_offset + k) = dynamic_offset + k;
@@ -10501,7 +10617,7 @@ reserve_block_ret(WASMLoaderContext *loader_ctx, uint8 opcode,
         for (j = 0; j < value_count; j++)
             emit_operand(loader_ctx, dst_offsets[j]);
 
-        if (opcode == WASM_OP_ELSE)
+        if (RESERVE_ELSE_LIKE(opcode))
             emit_label(opcode);
 
         wasm_runtime_free(emit_data);
@@ -10945,7 +11061,9 @@ wasm_loader_check_br(WASMLoaderContext *loader_ctx, uint32 depth, uint8 opcode,
         }
 
 #if WASM_ENABLE_FAST_INTERP != 0
-        emit_br_info(target_block, opcode == WASM_OP_BR);
+        /* rethrow only names a catch: no branch, nothing to emit */
+        if (opcode != WASM_OP_RETHROW)
+            emit_br_info(target_block, opcode == WASM_OP_BR);
 #endif
 
         /* Restore the stack data, note that frame_ref_bottom,
@@ -11043,7 +11161,9 @@ wasm_loader_check_br(WASMLoaderContext *loader_ctx, uint32 depth, uint8 opcode,
     }
 
 #if WASM_ENABLE_FAST_INTERP != 0
-    emit_br_info(target_block, opcode == WASM_OP_BR);
+    /* rethrow only names a catch: no branch, nothing to emit */
+    if (opcode != WASM_OP_RETHROW)
+        emit_br_info(target_block, opcode == WASM_OP_BR);
 #endif
 
     ret = true;
@@ -11113,9 +11233,8 @@ check_branch_block_for_delegate(WASMLoaderContext *loader_ctx, uint8 **p_buf,
         goto fail;
     }
     frame_csp_tmp = loader_ctx->frame_csp - depth - 2;
-#if WASM_ENABLE_FAST_INTERP != 0
-    emit_br_info(frame_csp_tmp, false);
-#endif
+    /* No branch info for the fast interpreter: delegate is not a branch,
+       its target goes into the try regions table. */
 
     *p_buf = p;
     return frame_csp_tmp;
@@ -11645,6 +11764,13 @@ wasm_loader_prepare_bytecode(WASMModule *module, WASMFunction *func,
      * the end opcode and then raising the exception.
      */
     bool pending_exception = false;
+#if WASM_ENABLE_EXCE_HANDLING != 0
+    /* Try regions seen so far in this pass (the first pass creates them,
+       the second fills in code positions and slots), and the size of a
+       region's rethrow record: the tag index and the largest payload. */
+    uint32 fast_eh_seen = 0;
+    uint32 fast_eh_record_cells = 1 + fast_eh_max_tag_cells(module);
+#endif
 
     LOG_OP("\nProcessing func | [%d] params | [%d] locals | [%d] return\n",
            func->param_cell_num, func->local_cell_num, func->ret_cell_num);
@@ -11698,6 +11824,9 @@ wasm_loader_prepare_bytecode(WASMModule *module, WASMFunction *func,
     loader_ctx->preserved_local_offset = INT16_MAX;
 
 re_scan:
+#if WASM_ENABLE_EXCE_HANDLING != 0
+    fast_eh_seen = 0;
+#endif
     if (loader_ctx->code_compiled_size > 0) {
         if (!wasm_loader_ctx_reinit(loader_ctx)) {
             set_error_buf(error_buf, error_buf_size, "allocate memory failed");
@@ -12087,7 +12216,41 @@ re_scan:
                 }
 #if WASM_ENABLE_EXCE_HANDLING != 0
                 else if (opcode == WASM_OP_TRY) {
+                    /* No code: a try only opens a region in the table. Its
+                       body starts here; an exception its clauses do not
+                       take goes to the innermost enclosing try whose body
+                       contains this one (a try in its catch state does
+                       not: its label is CATCH by then). */
+                    BranchBlock *block = loader_ctx->frame_csp - 1, *outer;
+                    int32 next = -1, idx;
+
                     skip_label();
+                    if (BLOCK_HAS_PARAM(block_type)) {
+                        if (!copy_params_to_dynamic_space(
+                                loader_ctx, error_buf, error_buf_size))
+                            goto fail;
+                    }
+                    for (outer = block - 1;
+                         outer >= loader_ctx->frame_csp_bottom; outer--) {
+                        if (outer->label_type == LABEL_TYPE_TRY) {
+                            next = outer->fast_eh_idx;
+                            break;
+                        }
+                    }
+                    if (loader_ctx->p_code_compiled == NULL) {
+                        if (!fast_eh_add_region(func, next, &idx, error_buf,
+                                                error_buf_size))
+                            goto fail;
+                    }
+                    else {
+                        idx = (int32)fast_eh_seen;
+                        bh_assert(fast_eh_seen < func->fast_eh_count);
+                        func->fast_eh[idx].body_start =
+                            loader_ctx->p_code_compiled;
+                    }
+                    fast_eh_seen++;
+                    block->fast_eh_idx = idx;
+                    block->fast_eh_clause = 0;
                 }
 #endif
                 else if (opcode == WASM_OP_IF) {
@@ -12253,6 +12416,23 @@ re_scan:
                 param_count = func->func_type->param_count;
 #endif
 
+#if WASM_ENABLE_FAST_INTERP != 0
+                /* THROW <tag:u32> <offset:i16 of each param, last first>.
+                   In unreachable code the values may not be on this
+                   block's stack; that code never runs, 0 stands in. */
+                emit_uint32(loader_ctx, tag_index);
+                {
+                    int16 *fo = loader_ctx->frame_offset;
+                    int16 *fo_floor = loader_ctx->frame_offset_bottom
+                                      + cur_block->stack_cell_num;
+                    for (tti = (int32)tag_type->param_count - 1; tti >= 0;
+                         tti--) {
+                        fo -= wasm_value_type_cell_num(tag_type->types[tti]);
+                        emit_operand(loader_ctx, fo >= fo_floor ? *fo : 0);
+                    }
+                }
+#endif
+
                 /* throw is stack polymorphic */
                 (void)label_type;
                 RESET_STACK();
@@ -12278,6 +12458,12 @@ re_scan:
                     goto fail;
                 }
 
+#if WASM_ENABLE_FAST_INTERP != 0
+                /* RETHROW <region:u32>: the region whose record holds the
+                   exception its clause caught */
+                emit_uint32(loader_ctx, (uint32)frame_csp_tmp->fast_eh_idx);
+#endif
+
                 BranchBlock *cur_block = loader_ctx->frame_csp - 1;
                 uint8 label_type = cur_block->label_type;
                 (void)label_type;
@@ -12296,8 +12482,49 @@ re_scan:
                 uint8 label_type = cur_block->label_type;
 
                 (void)label_type;
+#if WASM_ENABLE_FAST_INTERP != 0
+                {
+                    /* The region's body ends here, and what it does not
+                       handle (it has no clauses) goes to the innermost try
+                       whose body contains the delegate's target label: the
+                       target itself if it is a try in its body, else the
+                       next one out; -1 is the caller. */
+                    WASMFastEHRegion *region =
+                        &func->fast_eh[cur_block->fast_eh_idx];
+                    BranchBlock *b;
+                    int32 next = -1;
+
+                    for (b = frame_csp_tmp; b >= loader_ctx->frame_csp_bottom;
+                         b--) {
+                        if (b->label_type == LABEL_TYPE_TRY) {
+                            next = b->fast_eh_idx;
+                            break;
+                        }
+                    }
+                    region->is_delegate = true;
+                    region->next = next;
+                    if (loader_ctx->p_code_compiled)
+                        region->body_end = loader_ctx->p_code_compiled;
+                }
+
+                /* Then it ends the try like `end`: results to the block's
+                   slots, branches to the try's label land here. */
+                if (!check_block_stack(loader_ctx, cur_block, error_buf,
+                                       error_buf_size))
+                    goto fail;
+                POP_CSP();
+                skip_label();
+                if (!reserve_block_ret(loader_ctx, opcode, disable_emit,
+                                       error_buf, error_buf_size)) {
+                    free_label_patch_list(loader_ctx->frame_csp);
+                    goto fail;
+                }
+                apply_label_patch(loader_ctx, 0, PATCH_END);
+                free_label_patch_list(loader_ctx->frame_csp);
+#else
                 /* DELEGATE ends the block */
                 POP_CSP();
+#endif
                 break;
             }
             case WASM_OP_CATCH:
@@ -12344,6 +12571,37 @@ re_scan:
                     goto fail;
                 }
 
+#if WASM_ENABLE_FAST_INTERP != 0
+                WASMFastEHRegion *region =
+                    &func->fast_eh[cur_block->fast_eh_idx];
+                uint32 clause = cur_block->fast_eh_clause++;
+
+                /* End the segment before (the try body or the previous
+                   clause) like `else` ends an if's: check and copy its
+                   results to the block's slots, jump to the try's end.
+                   The clause's code starts after that jump. */
+                if (!check_block_stack(loader_ctx, cur_block, error_buf,
+                                       error_buf_size))
+                    goto fail;
+                if (label_type == LABEL_TYPE_TRY && loader_ctx->p_code_compiled)
+                    region->body_end = loader_ctx->p_code_compiled;
+                if (!reserve_block_ret(loader_ctx, opcode, disable_emit,
+                                       error_buf, error_buf_size))
+                    goto fail;
+                emit_empty_label_addr_and_frame_ip(PATCH_END);
+                if (loader_ctx->p_code_compiled == NULL) {
+                    if (!fast_eh_add_catch(region, tag_index,
+                                           func_type->param_count, error_buf,
+                                           error_buf_size))
+                        goto fail;
+                }
+                else {
+                    bh_assert(clause < region->catch_count);
+                    region->catches[clause].handler_pc =
+                        loader_ctx->p_code_compiled;
+                }
+#endif
+
                 /*
                  * replace frame_csp by LABEL_TYPE_CATCH
                  */
@@ -12352,6 +12610,26 @@ re_scan:
                 /* RESET_STACK removes the values pushed in TRY or previous
                  * CATCH Blocks */
                 RESET_STACK();
+                /* a clause is reachable whatever the body ended with */
+                SET_CUR_BLOCK_STACK_POLYMORPHIC_STATE(false);
+
+#if WASM_ENABLE_FAST_INTERP != 0
+                /* The rethrow record first, at the block's base, then the
+                   caught values, each in a fresh slot. */
+                region->record_offset = cur_block->dynamic_offset;
+                loader_ctx->dynamic_offset =
+                    cur_block->dynamic_offset + fast_eh_record_cells;
+                if (loader_ctx->dynamic_offset
+                    > loader_ctx->max_dynamic_offset) {
+                    loader_ctx->max_dynamic_offset =
+                        loader_ctx->dynamic_offset;
+                    if (loader_ctx->max_dynamic_offset >= INT16_MAX) {
+                        set_error_buf(error_buf, error_buf_size,
+                                      "fast interpreter offset overflow");
+                        goto fail;
+                    }
+                }
+#endif
 
 #if WASM_ENABLE_GC != 0
                 WASMRefType *ref_type;
@@ -12370,7 +12648,33 @@ re_scan:
                         j++;
                     }
 #endif
+#if WASM_ENABLE_FAST_INTERP != 0
+                    {
+                        int16 slot = (int16)loader_ctx->dynamic_offset;
+
+                        if (!wasm_loader_push_frame_ref_offset(
+                                loader_ctx, func_type->types[i], true, slot,
+                                error_buf, error_buf_size))
+                            goto fail;
+                        loader_ctx->dynamic_offset +=
+                            wasm_value_type_cell_num(func_type->types[i]);
+                        if (loader_ctx->dynamic_offset
+                            > loader_ctx->max_dynamic_offset) {
+                            loader_ctx->max_dynamic_offset =
+                                loader_ctx->dynamic_offset;
+                            if (loader_ctx->max_dynamic_offset >= INT16_MAX) {
+                                set_error_buf(error_buf, error_buf_size,
+                                              "fast interpreter offset "
+                                              "overflow");
+                                goto fail;
+                            }
+                        }
+                        if (loader_ctx->p_code_compiled)
+                            region->catches[clause].param_offsets[i] = slot;
+                    }
+#else
                     PUSH_TYPE(func_type->types[i]);
+#endif
                 }
                 break;
             }
@@ -12387,6 +12691,30 @@ re_scan:
                     goto fail;
                 }
 
+#if WASM_ENABLE_FAST_INTERP != 0
+                {
+                    /* As for catch: end the segment before, then the
+                       clause starts after the jump, with the rethrow
+                       record at the block's base and no values. */
+                    WASMFastEHRegion *region =
+                        &func->fast_eh[cur_block->fast_eh_idx];
+
+                    if (!check_block_stack(loader_ctx, cur_block, error_buf,
+                                           error_buf_size))
+                        goto fail;
+                    if (cur_block->label_type == LABEL_TYPE_TRY
+                        && loader_ctx->p_code_compiled)
+                        region->body_end = loader_ctx->p_code_compiled;
+                    if (!reserve_block_ret(loader_ctx, opcode, disable_emit,
+                                           error_buf, error_buf_size))
+                        goto fail;
+                    emit_empty_label_addr_and_frame_ip(PATCH_END);
+                    if (loader_ctx->p_code_compiled)
+                        region->catch_all_pc = loader_ctx->p_code_compiled;
+                    region->record_offset = cur_block->dynamic_offset;
+                }
+#endif
+
                 /* no immediates */
                 /* replace frame_csp by LABEL_TYPE_CATCH_ALL */
                 cur_block->label_type = LABEL_TYPE_CATCH_ALL;
@@ -12394,6 +12722,23 @@ re_scan:
                 /* RESET_STACK removes the values pushed in TRY or previous
                  * CATCH Blocks */
                 RESET_STACK();
+                /* a clause is reachable whatever the body ended with */
+                SET_CUR_BLOCK_STACK_POLYMORPHIC_STATE(false);
+
+#if WASM_ENABLE_FAST_INTERP != 0
+                loader_ctx->dynamic_offset =
+                    cur_block->dynamic_offset + fast_eh_record_cells;
+                if (loader_ctx->dynamic_offset
+                    > loader_ctx->max_dynamic_offset) {
+                    loader_ctx->max_dynamic_offset =
+                        loader_ctx->dynamic_offset;
+                    if (loader_ctx->max_dynamic_offset >= INT16_MAX) {
+                        set_error_buf(error_buf, error_buf_size,
+                                      "fast interpreter offset overflow");
+                        goto fail;
+                    }
+                }
+#endif
 
                 /* catch_all has no tagtype and therefore no parameters */
                 break;
@@ -12492,6 +12837,14 @@ re_scan:
 #endif
                     goto handle_op_else;
                 }
+
+#if WASM_ENABLE_EXCE_HANDLING != 0 && WASM_ENABLE_FAST_INTERP != 0
+                /* a try with no clause: its body ends here */
+                if (cur_block->label_type == LABEL_TYPE_TRY
+                    && loader_ctx->p_code_compiled)
+                    func->fast_eh[cur_block->fast_eh_idx].body_end =
+                        loader_ctx->p_code_compiled;
+#endif
 
                 POP_CSP();
 

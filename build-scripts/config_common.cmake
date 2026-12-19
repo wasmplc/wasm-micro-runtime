@@ -447,6 +447,12 @@ if (WAMR_BUILD_PERF_PROFILING EQUAL 1 OR
   endif ()
 endif ()
 if (WAMR_BUILD_EXCE_HANDLING EQUAL 1)
+  # The fast interpreter has exception handling
+  # (doc/fast_interp_exception_handling.md), but not together with GC.
+  if ((WAMR_BUILD_FAST_INTERP EQUAL 1) AND (WAMR_BUILD_INTERP EQUAL 1)
+      AND (WAMR_BUILD_GC EQUAL 1))
+    message (FATAL_ERROR "WAMR_BUILD_EXCE_HANDLING with the fast interpreter does not support WAMR_BUILD_GC")
+  endif ()
   add_definitions (-DWASM_ENABLE_EXCE_HANDLING=1)
   add_definitions (-DWASM_ENABLE_TAGS=1)
   message ("     Exception Handling enabled")
